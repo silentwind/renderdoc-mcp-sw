@@ -9,6 +9,77 @@ import renderdoc as rd
 from ..utils import Parsers
 
 
+_COMPRESSED = ("BC1", "BC2", "BC3", "BC4", "BC5", "BC6", "BC7", "ETC2", "EAC", "ASTC", "PVRTC")
+_PACKED = ("R10G10B10A2", "R11G11B10", "R5G6B5", "R5G5B5A1", "R9G9B9E5", "R4G4B4A4", "R4G4", "A8")
+_DEPTH = ("D16S8", "D24S8", "D32S8", "S8")
+_USAGE_FLAGS = ("ShaderRead", "ColorTarget", "DepthTarget", "ShaderReadWrite", "SwapBuffer")
+
+
+def _enum_name(v):
+    return str(v).split(".")[-1]
+
+
+def format_description(fmt):
+    """Format details from RenderDoc's ResourceFormat (not parsed from the name,
+    except the ASTC block size, which the format struct doesn't carry)."""
+    import re
+    ftype = _enum_name(fmt.type)
+    name = fmt.Name()
+    info = {"name": name, "type": ftype}
+    compressed = ftype.startswith(_COMPRESSED)
+    info["compressed"] = compressed
+    if compressed:
+        info["family"] = "BC" if ftype.startswith("BC") else ftype
+        m = re.search(r"(\d+)x(\d+)", name) if ftype == "ASTC" else None
+        info["block"] = [int(m.group(1)), int(m.group(2))] if m else [4, 4]
+    elif ftype.startswith(_PACKED):
+        info["family"] = "packed"
+    elif ftype.startswith(_DEPTH) or _enum_name(fmt.compType) == "Depth":
+        info["family"] = "depth_stencil"
+    else:
+        info["family"] = "regular" if ftype == "Regular" else ftype.lower()
+    try:
+        info["srgb"] = bool(fmt.SRGBCorrected())
+    except Exception:
+        info["srgb"] = "SRGB" in name.upper()
+    try:
+        info["bgra_order"] = bool(fmt.BGRAOrder())
+    except Exception:
+        pass
+    info["channels"] = fmt.compCount
+    if info["family"] == "regular":
+        # Packed / block / depth formats don't have a per-channel byte width.
+        info["channel_bytes"] = fmt.compByteWidth
+    info["channel_type"] = _enum_name(fmt.compType)
+    return info
+
+
+def texture_description(ctx, tex):
+    """Metadata of one TextureDescription."""
+    info = {"resource_id": str(tex.resourceId)}
+    try:
+        info["name"] = ctx.GetResourceName(tex.resourceId)
+    except Exception:
+        pass
+    info.update({
+        "width": tex.width, "height": tex.height, "depth": tex.depth,
+        "array_size": tex.arraysize, "mip_levels": tex.mips,
+        "dimension": _enum_name(tex.type), "cubemap": bool(getattr(tex, "cubemap", False)),
+        "msaa_samples": tex.msSamp, "byte_size": tex.byteSize,
+        "format": tex.format.Name(),
+        "format_info": format_description(tex.format),
+    })
+    flags = []
+    for f in _USAGE_FLAGS:
+        bit = getattr(rd.TextureCategory, f, None)
+        if bit is not None and tex.creationFlags & bit:
+            flags.append(f)
+    info["usage_flags"] = flags
+    info["mip_sizes"] = [[max(1, tex.width >> i), max(1, tex.height >> i)]
+                         for i in range(min(int(tex.mips), 16))]
+    return info
+
+
 class ResourceService:
     """Resource information service"""
 
@@ -26,8 +97,9 @@ class ResourceService:
                 return tex
         return None
 
-    def get_buffer_contents(self, resource_id, offset=0, length=0):
-        """Get buffer data"""
+    def get_buffer_contents(self, resource_id, offset=0, length=0, out_path=None):
+        """Get buffer data. out_path: write the raw bytes to this file instead of
+        returning them base64-encoded."""
         if not self.ctx.IsCaptureLoaded():
             raise ValueError("No capture loaded")
 
@@ -61,8 +133,18 @@ class ResourceService:
                 "length": len(data),
                 "total_size": buf_desc.length,
                 "offset": offset,
-                "content_base64": base64.b64encode(data).decode("ascii"),
             }
+            if out_path:
+                import os
+                path = os.path.abspath(out_path)
+                folder = os.path.dirname(path)
+                if folder and not os.path.isdir(folder):
+                    os.makedirs(folder)
+                with open(path, "wb") as fh:
+                    fh.write(bytes(data))
+                result["data"]["path"] = path
+            else:
+                result["data"]["content_base64"] = base64.b64encode(data).decode("ascii")
 
         self._invoke(callback)
 
@@ -70,42 +152,37 @@ class ResourceService:
             raise ValueError(result["error"])
         return result["data"]
 
-    def get_texture_info(self, resource_id):
-        """Get texture metadata"""
+    def get_texture_info(self, resource_id=None, event_id=None, render_target=0, depth=False):
+        """Texture metadata: size, mips, format details (compressed, sRGB, channels),
+        usage flags and name. Give resource_id, or event_id (+ render_target / depth)
+        to pick a target bound at that event."""
         if not self.ctx.IsCaptureLoaded():
             raise ValueError("No capture loaded")
-
-        result = {"texture": None, "error": None}
+        if resource_id is None and event_id is None:
+            raise ValueError("Pass resource_id, or event_id (with render_target or depth=True)")
+        out = {}
 
         def callback(controller):
-            try:
-                tex_desc = self._find_texture_by_id(controller, resource_id)
-
-                if not tex_desc:
-                    result["error"] = "Texture not found: %s" % resource_id
-                    return
-
-                result["texture"] = {
-                    "resource_id": resource_id,
-                    "width": tex_desc.width,
-                    "height": tex_desc.height,
-                    "depth": tex_desc.depth,
-                    "array_size": tex_desc.arraysize,
-                    "mip_levels": tex_desc.mips,
-                    "format": str(tex_desc.format.Name()),
-                    "dimension": str(tex_desc.type),
-                    "msaa_samples": tex_desc.msSamp,
-                    "byte_size": tex_desc.byteSize,
-                }
-            except Exception as e:
-                import traceback
-                result["error"] = "Error: %s\n%s" % (str(e), traceback.format_exc())
+            from ..utils import Helpers
+            if event_id is not None:
+                controller.SetFrameEvent(int(event_id), True)
+                rid = Helpers.resolve_target(controller, event_id, resource_id,
+                                             render_target, depth)
+            else:
+                rid = Parsers.parse_resource_id(resource_id)
+            tex = next((t for t in controller.GetTextures() if t.resourceId == rid), None)
+            if tex is None:
+                if any(b.resourceId == rid for b in controller.GetBuffers()):
+                    raise ValueError("%s is a buffer, not a texture; use get_buffer_contents"
+                                     % rid)
+                raise ValueError("Texture not found: %s" % rid)
+            out["result"] = texture_description(self.ctx, tex)
 
         self._invoke(callback)
-
-        if result["error"]:
-            raise ValueError(result["error"])
-        return result["texture"]
+        res = out["result"]
+        if event_id is not None:
+            res["event_id"] = int(event_id)
+        return res
 
     def get_texture_data(self, resource_id, mip=0, slice=0, sample=0, depth_slice=None):
         """Get texture pixel data."""

@@ -1,7 +1,11 @@
 {
+    "enabledMcpjsonServers": [
+        "renderdoc"
+    ],
     "permissions": {
         "allow": [
             "Bash(python scripts/install_extension.py)",
+            "Bash(uv run:*)",
             "mcp__renderdoc"
         ]
     },

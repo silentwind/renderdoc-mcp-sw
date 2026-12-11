@@ -1,7 +1,18 @@
 {
   "mcpServers": {
     "renderdoc": {
-      "command": "renderdoc-mcp"
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${CLAUDE_PROJECT_DIR:-.}",
+        "renderdoc-mcp"
+      ],
+      "env": {
+        "RENDERDOC_MCP_TIMEOUT": "60"
+      },
+      "timeout": 600000
     }
   }
 }

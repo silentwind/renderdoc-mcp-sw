@@ -26,6 +26,11 @@ class MCPBridgeServer(QObject):
         self.handler = handler
         self._timer = None
         self._running = False
+        # Guards against re-entry: long requests pump the Qt event loop, which
+        # can fire this timer again while the previous request is still running.
+        self._busy = False
+        # Set by the extension: reloads the extension's modules and returns info.
+        self.reload_hook = None
 
         # Create IPC directory
         if not os.path.exists(IPC_DIR):
@@ -74,6 +79,16 @@ class MCPBridgeServer(QObject):
         if not self._running:
             return
 
+        if self._busy:
+            return
+
+        # Reconnect RenderDoc's replay context if it dropped. Only between
+        # requests: switching contexts during an attach/capture would break it.
+        try:
+            self.handler.tick()
+        except Exception:
+            traceback.print_exc()
+
         # Check if request file exists
         if not os.path.exists(REQUEST_FILE):
             return
@@ -82,6 +97,7 @@ class MCPBridgeServer(QObject):
         if os.path.exists(LOCK_FILE):
             return
 
+        self._busy = True
         try:
             # Read request
             with open(REQUEST_FILE, "r", encoding="utf-8") as f:
@@ -90,9 +106,13 @@ class MCPBridgeServer(QObject):
             # Remove request file
             os.remove(REQUEST_FILE)
 
-            # Process request
+            # Process request. reload_extension is handled here because it
+            # replaces the handler itself.
             try:
-                response = self.handler.handle(request)
+                if request.get("method") == "reload_extension" and self.reload_hook:
+                    response = {"id": request.get("id"), "result": self.reload_hook()}
+                else:
+                    response = self.handler.handle(request)
             except Exception as e:
                 traceback.print_exc()
                 response = {
@@ -100,10 +120,16 @@ class MCPBridgeServer(QObject):
                     "error": {"code": -32603, "message": str(e)}
                 }
 
-            # Write response
-            with open(RESPONSE_FILE, "w", encoding="utf-8") as f:
+            # Write response atomically: the client polls for the file and reads
+            # it as soon as it exists, so a large response written in place could
+            # be read half-written ("Expecting value ... column N").
+            tmp = RESPONSE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(response, f)
+            os.replace(tmp, RESPONSE_FILE)
 
         except Exception as e:
             print("[MCP Bridge] Error processing request: %s" % str(e))
             traceback.print_exc()
+        finally:
+            self._busy = False

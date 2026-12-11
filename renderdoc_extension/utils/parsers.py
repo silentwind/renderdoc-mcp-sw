@@ -24,17 +24,38 @@ class Parsers:
             raise ValueError("Unknown shader stage: %s" % stage_str)
         return stage_map[stage_lower]
 
+    _ctx = None
+
+    @staticmethod
+    def set_context(ctx):
+        """CaptureContext used to resolve resource id strings."""
+        Parsers._ctx = ctx
+
     @staticmethod
     def parse_resource_id(resource_id_str):
-        """Parse resource ID string to ResourceId object"""
-        # Handle formats like "ResourceId::123" or just "123"
-        rid = rd.ResourceId()
-        if "::" in resource_id_str:
-            id_part = resource_id_str.split("::")[-1]
-        else:
-            id_part = resource_id_str
-        rid.id = int(id_part)
-        return rid
+        """Resolve "ResourceId::123" (or "123") to the capture's ResourceId.
+
+        rd.ResourceId has no settable id from Python (assigning .id is silently
+        ignored and leaves a null id), so look the id up among the capture's
+        resources instead.
+        """
+        text = str(resource_id_str).strip()
+        num = text.split("::")[-1]
+        wanted = "ResourceId::" + num
+        ctx = Parsers._ctx
+        if ctx is not None:
+            pools = []
+            for getter in ("GetResources", "GetTextures", "GetBuffers"):
+                try:
+                    pools.append(getattr(ctx, getter)())
+                except Exception:
+                    pass
+            for pool in pools:
+                for res in pool:
+                    rid = getattr(res, "resourceId", None)
+                    if rid is not None and str(rid) == wanted:
+                        return rid
+        raise ValueError("Unknown resource id %s in the open capture" % wanted)
 
     @staticmethod
     def extract_numeric_id(resource_id_str):

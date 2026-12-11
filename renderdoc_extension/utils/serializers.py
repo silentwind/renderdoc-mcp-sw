@@ -39,6 +39,24 @@ class Serializers:
         return flag_names
 
     @staticmethod
+    def variable_value(var):
+        """Values of a leaf ShaderVariable as a flat list, or None if unknown."""
+        count = max(1, var.rows) * max(1, var.columns)
+        kind = str(var.type).split(".")[-1].lower()
+        try:
+            if kind in ("float", "half"):
+                return [round(v, 6) for v in var.value.f32v[:count]]
+            if kind == "double":
+                return list(var.value.f64v[:count])
+            if kind in ("sint", "int", "sshort", "sbyte", "slong"):
+                return list(var.value.s32v[:count])
+            if kind in ("uint", "ushort", "ubyte", "ulong", "bool", "enum"):
+                return list(var.value.u32v[:count])
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
     def serialize_variables(variables):
         """Serialize shader variables to JSON format"""
         result = []
@@ -50,19 +68,12 @@ class Serializers:
                 "columns": var.columns,
             }
 
-            # Get value based on type
-            try:
-                if var.type == rd.VarType.Float:
-                    count = var.rows * var.columns
-                    var_info["value"] = list(var.value.f32v[:count])
-                elif var.type == rd.VarType.Int:
-                    count = var.rows * var.columns
-                    var_info["value"] = list(var.value.s32v[:count])
-                elif var.type == rd.VarType.UInt:
-                    count = var.rows * var.columns
-                    var_info["value"] = list(var.value.u32v[:count])
-            except Exception:
-                pass
+            # Get value based on type. Dispatch on the enum's name: the VarType
+            # members differ between RenderDoc versions (1.44 has SInt, not Int).
+            if not var.members:
+                value = Serializers.variable_value(var)
+                if value is not None:
+                    var_info["value"] = value
 
             # Nested members
             if var.members:
